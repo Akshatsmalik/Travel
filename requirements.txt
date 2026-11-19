@@ -1,0 +1,12 @@
+# Runtime dependencies for the group travel planner (Python 3.11+)
+python-dotenv>=1.0
+psycopg[binary]>=3.2
+pydantic[email]>=2.7
+langgraph>=1.0
+langchain-google-genai>=2.0
+deepagents>=0.5
+tavily-python>=0.5
+
+# Optional: Supabase REST / Auth / Storage client used by
+# supabase_db.get_supabase_client(). The SQL path does not need it.
+# supabase>=2.0
