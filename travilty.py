@@ -12,7 +12,6 @@ from functools import lru_cache
 from typing import Literal
 import uuid
 from dotenv import load_dotenv
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from tavily import TavilyClient
@@ -80,7 +79,6 @@ def get_llm():
 
 
 def preferences_text(preferences: list[dict]) -> str:
-    print(preferences)
     lines = []
     for p in preferences:
         lines.append(
@@ -120,21 +118,41 @@ def evaluate_conflicts(state: TripState) -> dict:
             f"No preferences found for trip {state['trip_id']}. "
             "Every member must fill in trip_preferences before planning."
         )
-    print("preferences",preferences)
+    print("preferences", preferences)
+    negotiations = state.get("negotiations") or []
+    if negotiations:
+        history = "\n".join(
+            f"- {n['user_id']} (round {n['round']}): "
+            f"{n['suggested_change']} -> {n['status']}"
+            for n in negotiations
+        )
+    else:
+        history = "none"
+
     prompt = (
         "You are planning one trip for a group of friends.\n"
         "Compare the preferences below and report only real clashes: budgets "
         "far apart, incompatible dates, or conflicting destinations/conditions.\n"
-        "Never suggest a change that a person already accepted or declined "
-        "(these are written into their conditions).\n"
         f"Compromise rounds used so far: {state.get('round', 0)}.\n\n"
-        f"Preferences:\n{preferences_text(preferences)}"
+        "Previous compromise offers for this trip:\n"
+        f"{history}\n"
+        "Never ask again for something that was declined. Treat an accepted "
+        "offer as already agreed, so it is no longer a conflict.\n\n"
+        f"Preferences:{preferences}"
     )
-    report = get_llm().with_structured_output(ConflictReport).invoke(prompt)
-    if not report.has_conflicts:
-        return {"conflicts": []}
-    return {"conflicts": [c.model_dump() for c in report.conflicts]} #converts into dictionary
-
+    report=get_llm().with_structured_output(
+        ConflictReport,
+        method="json_schema"
+    )
+    report1=report.invoke(prompt)
+    # report = get_llm().with_structured_output(ConflictReport).invoke(prompt)
+    if not report1.has_conflicts:
+        return {'conflicts': []}
+    else:
+        conflicts = []
+        for c in report1.conflicts:
+            conflicts.append(c.model_dump())
+        return {"conflicts": conflicts}
 
 def propose_compromise(state: TripState) -> dict:
     """Turn each conflict into one short, concrete request for that person."""
@@ -142,11 +160,15 @@ def propose_compromise(state: TripState) -> dict:
     print("Conflicts",conflicts)
     if not conflicts:
         return {}
-
+    
     prompt = (
         "For each clash below, write one short, concrete request that the person "
         "can accept or decline, for example 'raise your budget to 15000' or "
-        "'shift your dates by two days'. Keep the same user_id for each entry.\n\n"
+        "'shift your dates by two days'. Keep the same user_id for each entry.\n"
+        "If the request is about the budget, also set new_budget_max to the "
+        "numeric ceiling you propose. If it is about the destination, set "
+        "new_destination. Leave both null for any other kind of request.\n\n"
+        f"Current preferences:\n{state.get('preferences')}\n\n"
         f"Clashes:\n{conflicts}"
     )
     report = get_llm().with_structured_output(ConflictReport)
@@ -154,16 +176,21 @@ def propose_compromise(state: TripState) -> dict:
     return {"conflicts": [c.model_dump() for c in x.conflicts]}
 
 
+
+# NotE SO LETS SAY EACH HAVE DIFFERENT PLACES TO GO 
+# OPTION 1 - PICK THE PLACE WITH MAJORITY LIKE 3 PEEPS WANNA GO CHANDIGARH WE GO CHANDIGARH USING A FREQ COUNTER
+# OPTION 2 - IF LET SAY SOMEHOW EACH ONE HAVE DIFFERENT PLACES ASK FOR EACH OF THEM TO CHANGE IWTH RANDOM PLACES
+# OPTION 3 - IF BUDGET IS THE ISSUE START FROM THE MIDDLE (BINARY SEARCH TYPES SHIT) AND KEEP ADJUSTING UNTIL ROUND IS OVER 
 def ask_minority(state: TripState) -> dict:
     """Pause the graph until the asked people answer (needs a checkpointer)."""
     conflicts = state.get("conflicts") or []
-    print("conflicts",conflicts)
+    print("conflicts", conflicts)
     if not conflicts:
         return {}
 
     requests = [
         {
-            # "user_id": conflict["user_id"],
+            "user_id": conflict["user_id"],
             "issue": conflict["issue"],
             "suggested_change": conflict["suggested_change"],
         }
@@ -181,16 +208,25 @@ def ask_minority(state: TripState) -> dict:
             for c in conflicts
         ]}
 
-
 def update_preferences(state: TripState) -> dict:
     """Store the answers and add one round."""
+    conflicts = state.get("conflicts") or []
+    if not conflicts:
+        return {}
 
-    for conflict in state.get("conflicts") or []:
+    for conflict in conflicts:
         dbquery.save_negotiation(
             state, conflict, accepted=bool(conflict.get("accepted"))
         )
-    return {"round": state.get("round", 0) + 1, 
-            "conflicts": []}
+
+    # Reload so the next evaluate_conflicts sees accepted changes and the
+    # new negotiation history instead of the stale values in state.
+    return {
+        "round": state.get("round", 0) + 1,
+        "conflicts": [],
+        **dbquery.load_preferences(state),
+        **dbquery.load_negotiations(state),
+    }
     
 def chaeck_state(state:TripState):
     trip_id=state["trip_id"]
@@ -202,7 +238,6 @@ def chaeck_state(state:TripState):
     return trip_id,preferences,conflicts,round,itinerary,person_plans
 
 chaeck_state(TripState)
-
 
 def research_trip(state: TripState) -> dict:
     """Agent + Tavily research, then structure the result as a TravelItinerary."""
@@ -239,33 +274,6 @@ def research_trip(state: TripState) -> dict:
     )
     return {"itinerary": itinerary.model_dump()}
 
-
-def split_person_plans(state: TripState) -> dict:
-    """One PersonPlan per member: their own travel cost and personal total."""
-    prompt = (
-        "Split this group itinerary into one plan per person.\n"
-        "personal_total is their share of the shared costs plus their own "
-        "travel_cost. travel_cost is the round-trip transport from that "
-        "person's starting point. Use the itinerary currency.\n"
-        "Return exactly one entry per person, with the same user_id and name.\n\n"
-        f"Itinerary:\n{state.get('itinerary')}\n\n"
-        f"Preferences:\n{preferences_text(state.get('preferences') or [])}"
-    )
-    plans = get_llm().with_structured_output(PersonPlanList).invoke(prompt)
-    print(plans)
-    return {"person_plans": [p.model_dump() for p in plans.plans]}
-
-
-def save_and_notify(state: TripState) -> dict:
-    """Write the itinerary and person plans to Postgres."""
-    saved = dbquery.save_itinerary(state)
-    print(
-        "Saved itinerary version "
-        f"{saved['itinerary']['version']} for trip {state['trip_id']}"
-    )
-    return saved
-
-
 # --------------------------------------------------------------------------
 # Graph
 # --------------------------------------------------------------------------
@@ -280,16 +288,18 @@ def build_graph():
     graph = StateGraph(TripState)
 
     graph.add_node("load_preferences", dbquery.load_preferences)
+    graph.add_node("load_negotiations", dbquery.load_negotiations)
     graph.add_node("evaluate_conflicts", evaluate_conflicts)
     graph.add_node("propose_compromise", propose_compromise) #loop here
     graph.add_node("ask_minority", ask_minority) #here too
     graph.add_node("update_preferences", update_preferences)
     graph.add_node("research_trip", research_trip)
-    graph.add_node("split_person_plans", split_person_plans)
-    graph.add_node("save_and_notify", save_and_notify)
+    # graph.add_node("split_person_plans", split_person_plans)
+    # graph.add_node("save_and_notify", save_and_notify)
 
     graph.add_edge(START, "load_preferences")
-    graph.add_edge("load_preferences", "evaluate_conflicts")
+    graph.add_edge("load_preferences", "load_negotiations")
+    graph.add_edge("load_negotiations", "evaluate_conflicts")
     graph.add_conditional_edges(
         "evaluate_conflicts",
         route_after_evaluation,
@@ -298,121 +308,125 @@ def build_graph():
     graph.add_edge("propose_compromise", "ask_minority")
     graph.add_edge("ask_minority", "update_preferences")
     graph.add_edge("update_preferences", "evaluate_conflicts")
-    graph.add_edge("research_trip", "split_person_plans")
-    graph.add_edge("split_person_plans", "save_and_notify")
-    graph.add_edge("save_and_notify", END)
+    graph.add_edge("research_trip", END)
+    # graph.add_edge("split_person_plans", "save_and_notify")
+    # graph.add_edge("save_and_notify", END)
 
-    return graph.compile(checkpointer=MemorySaver())
+    return graph.compile(checkpointer=dbquery.get_checkpointer())
 
 
 app = build_graph()
 
 
-# --------------------------------------------------------------------------
-# Simple command-line demo (no frontend / backend)
-# --------------------------------------------------------------------------
-
-def _ask_int(prompt: str):
-    """Read a whole number; an empty answer means 'not provided'."""
-    while True:
-        raw = input(prompt).strip()
-        if not raw:
-            return None
-        try:
-            return int(raw)
-        except ValueError:
-            print("  Please enter a whole number, for example 20000.")
-
-
-def _ask_date(prompt: str):
-    """Read a YYYY-MM-DD date; an empty answer means 'any date'."""
-    while True:
-        raw = input(prompt).strip()
-        if not raw:
-            return None
-        try:
-            return date.fromisoformat(raw)
-        except ValueError:
-            print("  Please use YYYY-MM-DD, for example 2026-12-10.")
+def run(trip_id: str) -> dict:
+    config = {"configurable": {"thread_id": trip_id}}
+    state = {
+        "trip_id": trip_id,
+        "preferences": [],
+        "negotiations": [],
+        "conflicts": [],
+        "round": 0,
+        "itinerary": None,
+        "person_plans": [],
+    }
+    result = app.invoke(state, config=config)
+    return result
 
 
-def add_person_preferences(trip_id: str) -> dict:
-    """Ask one person for their preferences, validate them, save them to the DB."""
-    dbquery.ensure_trip(trip_id)
-    # number = dbquery.member_count(trip_id) + 1
-
-    # print(f"\nPreferences for traveler {number}")
-    budget_max = _ask_int("  Max budget: ")
-
-    starting_point = input("  Starting point: ").strip()
-    while not starting_point:
-        starting_point = input("  Starting point is required, please enter it: ").strip()
-
-    preferred_destination = input("  Preferred destination (blank = any): ").strip()
-    available_from = _ask_date("  Available from, YYYY-MM-DD (blank = any): ")
-    available_to = _ask_date("  Available to, YYYY-MM-DD (blank = any): ")
-    conditions = input("  Conditions / dealbreakers (blank = none): ").strip()
-
-    preference = PersonPreference(
-        user_id="22cb7654-09c8-4779-812b-f7532fdb3935",
-        # name=f"Traveler {number``}",
-        budget_max=budget_max,
-        starting_point=starting_point,
-        preferred_destination=preferred_destination or None,
-        available_from=available_from,
-        available_to=available_to,
-        conditions=conditions,
-    )
-
-    dbquery.add_member(trip_id, preference)
-    print(f"  Saved {preference.name} to trip {trip_id}")
-    return preference.model_dump()
+from dbquery import load_preferences, load_negotiations
 
 
-def add_people(trip_id: str) -> None:
-    """Keep asking for people until the user says stop."""
-    while True:
-        add_person_preferences(trip_id)
-        again = input("Add another person? (y/n) ").strip().lower()
-        if not again.startswith("y"):
+# def test_run(state: TripState):
+#     conflicts = evaluate_conflicts(state)
+#     state['conflicts']=conflicts
+#     while conflicts != []:
+#         input1=input("to exit the loop print y: ")
+#         if input1=='y':
+#             break
+#         compormise=propose_compromise(state)
+#         state['conflicts']=compormise
+#         print(state['negotiations'])
+#         minority=ask_minority(state)
+#         print(state['conflicts'])
+#     state['preferences']=update_preferences(state)
+    
+#     # print(state)
+#     return conflicts,state['preferences'],state['negotiations']
+
+
+
+def test_run(state: TripState):
+    conflicts = evaluate_conflicts(state)
+    state['conflicts'] = conflicts['conflicts']
+
+    while state['conflicts'] != []:
+        input1 = input("to exit the loop print y: ")
+        if input1 == 'y':
             break
 
+        compormise = propose_compromise(state)
+        state['conflicts'] = compormise['conflicts']
+        print(state['negotiations'])
 
-# def run(trip_id: str) -> dict:
-#     config = {"configurable": {"thread_id": trip_id}}
-#     state = {
-#         "trip_id": trip_id,
-#         "preferences": [],
-#         "conflicts": [],
-#         "round": 0,
-#         "itinerary": None,
-#         "person_plans": [],
-#     }
-#     result = app.invoke(state, config=config)
+        for c in state['conflicts']:
+            print(c['user_id'], '->', c['suggested_change'])
+            c['accepted'] = input("accept? (y/n): ").strip().lower() == 'y'
 
-#     while result.get("__interrupt__"):
-#         payload = result["__interrupt__"][0].value
-#         print(f"\nCompromise round {payload['round']}")
-#         answers = {}
-#         for request in payload["requests"]:
-#             print(f"- {request['user_id']}: {request['issue']}")
-#             print(f"  ask: {request['suggested_change']}")
-#             answer = input("  Accept? (y/n) ").strip().lower()
-#             answers[request["user_id"]] = answer.startswith("y")
-#         result = app.invoke(Command(resume=answers), config=config)
+        print(state['conflicts'])
 
-#     return result
+        # local update_preferences (no DB)
+        prefs = {p['user_id']: p for p in state['preferences']}
+        history = list(state['negotiations'])
+        rnd = state.get('round', 0) + 1
 
+        for c in state['conflicts']:
+            if c['accepted']:
+                p = prefs[c['user_id']]
+                if c.get('new_budget_max') is not None:
+                    p['budget_max'] = c['new_budget_max']
+                if c.get('new_destination'):
+                    p['preferred_destination'] = c['new_destination']
+
+            history.append({
+                'user_id': c['user_id'],
+                'round': rnd,
+                'issue': c['issue'],
+                'suggested_change': c['suggested_change'],
+                'status': 'accepted' if c['accepted'] else 'declined',
+            })
+
+        state['preferences'] = list(prefs.values())
+        state['negotiations'] = history
+        state['round'] = rnd
+        state['conflicts'] = []
+
+        conflicts = evaluate_conflicts(state)
+        state['conflicts'] = conflicts['conflicts']
+    
+    research = research_trip(state)
+    state.update(research)
+    return state
+
+
+def test_load_state(state: TripState):
+    state.update(load_preferences(state))
+    state.update(load_negotiations(state))
+    return test_run(state)
+
+
+if __name__ == "__main__":
+    print(test_load_state({"trip_id": "5f0a6891-e250-11f1-b468-005056c00008"}))
 
 # if __name__ == "__main__":
 #     trip_id = "5f0a6891-e250-11f1-b468-005056c00008"
-#     add_people(trip_id)
+#     prefernces=load_preferences(TripState)
+#     print(prefernces)
+#     # add_people(trip_id)
 #     final = run(trip_id)
 
 #     if final.get("itinerary") is None:
 #         raise RuntimeError(
 #             "The trip planner finished without generating an itinerary."
 #         )
-
 #     print("\nTravelItinerary:\n")
 #     print(TravelItinerary(**final["itinerary"]).model_dump_json(indent=2))

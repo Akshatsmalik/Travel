@@ -117,8 +117,23 @@ def load_preferences(state: TripState) -> dict:
     return {"preferences": [PersonPreference(**row).model_dump() for row in rows]}
 
 
+def load_negotiations(state: TripState) -> dict:
+    """Read the compromise history so the LLM does not repeat past asks."""
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT target_user_id::text AS user_id, round, issue,
+                      suggested_change, status
+               FROM negotiations
+               WHERE trip_id = %s::uuid
+               ORDER BY round, created_at""",
+            (state["trip_id"],),
+        ).fetchall()
+
+    return {"negotiations": rows}
+
+
 def save_negotiation(state: TripState, conflict: dict, accepted: bool) -> None:
-    """Save one compromise answer and turn it into a note on the person's row."""
+    """Store the answer in negotiations; apply accepted changes to the real fields."""
     current_round = state.get("round", 0) + 1
     status = "accepted" if accepted else "declined"
 
@@ -138,25 +153,53 @@ def save_negotiation(state: TripState, conflict: dict, accepted: bool) -> None:
             ),
         )
 
-        if accepted:
-            note = (
-                f"\nRound {current_round}: ACCEPTED compromise - "
-                f"{conflict['suggested_change']}."
-            )
-        else:
-            note = (
-                f"\nRound {current_round}: DECLINED compromise - "
-                f"{conflict['suggested_change']}. Firm constraint, "
-                f"do not ask for this change again."
+        # conditions is the user's own text, so it is never touched here.
+        if not accepted:
+            return
+
+        if conflict.get("new_budget_max") is not None:
+            conn.execute(
+                """UPDATE trip_preferences
+                   SET budget_max = %s, updated_at = now()
+                   WHERE trip_id = %s::uuid AND user_id = %s::uuid""",
+                (
+                    conflict["new_budget_max"],
+                    state["trip_id"],
+                    conflict["user_id"],
+                ),
             )
 
-        conn.execute(
-            """UPDATE trip_preferences
-               SET conditions = COALESCE(conditions, '') || %s,
-                   updated_at = now()
-               WHERE trip_id = %s::uuid AND user_id = %s::uuid""",
-            (note, state["trip_id"], conflict["user_id"]),
-        )
+        if conflict.get("new_destination"):
+            conn.execute(
+                """UPDATE trip_preferences
+                   SET preferred_destination = %s, updated_at = now()
+                   WHERE trip_id = %s::uuid AND user_id = %s::uuid""",
+                (
+                    conflict["new_destination"],
+                    state["trip_id"],
+                    conflict["user_id"],
+                ),
+            )
+
+
+def get_checkpointer():
+    """Return a Postgres-backed LangGraph checkpointer and create its tables.
+
+    Uses the session/direct connection (port 5432) because the checkpointer
+    needs prepared statements and a long-lived connection. Paused graph runs
+    are stored in Postgres, so they survive server restarts and multiple workers.
+    """
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    conn = supabase_db.connect(
+        direct=True,
+        autocommit=True,
+        prepare_threshold=0,
+        row_factory=dict_row,
+    )
+    checkpointer = PostgresSaver(conn)
+    checkpointer.setup()
+    return checkpointer
 
 
 def save_itinerary(state: TripState) -> dict:

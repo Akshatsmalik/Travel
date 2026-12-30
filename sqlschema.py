@@ -20,6 +20,14 @@ class Conflict(BaseModel):
     user_id: str = Field(description='The person whose preference clashes with the group')
     issue: str = Field(description='What clashes, for example budget far below the group median')
     suggested_change: str = Field(description='The compromise to ask this person for')
+    new_budget_max: Optional[int] = Field(
+        default=None,
+        description='Set only when the ask is to change the budget: the new budget_max to apply if accepted',
+    )
+    new_destination: Optional[str] = Field(
+        default=None,
+        description='Set only when the ask is to change the destination: the destination to apply if accepted',
+    )
 
 
 class ConflictReport(BaseModel):
@@ -79,6 +87,7 @@ class PersonPlanList(BaseModel):
 class TripState(TypedDict):
     trip_id: str
     preferences: List[dict]      # filled by load_preferences
+    negotiations: List[dict]     # filled by load_negotiations
     conflicts: List[dict]        # filled by evaluate_conflicts
     round: int                   # compromise rounds used so far
     itinerary: Optional[dict]    # filled by research_trip
